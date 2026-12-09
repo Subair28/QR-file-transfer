@@ -1,0 +1,271 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>QR File Transfer</title>
+<meta name="claude:search" content="Prototype one-way file transfer by animated QR code grids. Sender page shows a slideshow of fountain-coded QR codes from a chosen file. Receiver page scans them with the camera and rebuilds the file for download. Works on phones and laptops.">
+<script src="https://cdnjs.cloudflare.com/ajax/libs/qrcode-generator/1.4.4/qrcode.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jsQR/1.4.0/jsQR.min.js"></script>
+<style>
+:root{--bg:#f6f6f4;--fg:#1d1d1b;--mut:#6b6b66;--card:#fff;--acc:#2b6cb0;--line:#dcdcd6;box-sizing:border-box}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#161615;--fg:#eee;--mut:#9a9a94;--card:#222220;--acc:#6aa6e8;--line:#3a3a36}}
+:root[data-theme="dark"]{--bg:#161615;--fg:#eee;--mut:#9a9a94;--card:#222220;--acc:#6aa6e8;--line:#3a3a36}
+*{box-sizing:border-box}
+body{margin:0 auto;background:var(--bg);color:var(--fg);font:16px/1.4 system-ui,sans-serif;padding:16px;max-width:620px;min-height:100vh}
+h1{font-size:1.3rem;margin:4px 0 12px}
+.tabs{display:flex;gap:8px;margin-bottom:12px}
+button{font:inherit;padding:10px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer}
+button.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+button:disabled{opacity:.5;cursor:default}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px;margin-bottom:12px}
+label{display:block;margin:12px 0 4px;color:var(--mut);font-size:.9rem}
+input[type=range],select,input[type=file]{width:100%}
+.row{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.stage{display:grid;gap:6px;background:#fff;padding:12px;aspect-ratio:1;width:50vmin;margin:14px auto}
+.stage img{width:100%;height:auto;image-rendering:pixelated;display:block}
+.stage:empty{display:none}
+video{width:100%;border-radius:10px;background:#000;margin-top:10px}
+.info{font-size:.9rem;color:var(--mut);white-space:pre-line;margin-top:8px}
+progress{width:100%;height:14px;margin-top:10px}
+.bad{color:#c53030}.good{color:#2f855a}
+</style>
+</head>
+<body>
+<h1>QR file transfer</h1>
+<div class="tabs"><button id="tSend" class="on">Send</button><button id="tRecv">Receive</button></div>
+
+<section id="sendSec" class="card">
+  <label for="file">File to send</label>
+  <input type="file" id="file">
+  <label for="grid">Codes per frame</label>
+  <select id="grid">
+    <option value="1">1 (single code)</option>
+    <option value="2" selected>2 x 2 (4 codes)</option>
+    <option value="3">3 x 3 (9 codes)</option>
+  </select>
+  <label>Grid size on screen: <span id="areaV">50</span>%</label>
+  <input type="range" id="area" min="40" max="60" value="50">
+  <label>Frames per second: <span id="fpsV">4</span></label>
+  <input type="range" id="fps" min="1" max="10" value="4">
+  <div class="row"><button id="start" disabled>Start</button><button id="stop" disabled>Stop</button></div>
+  <div id="sendInfo" class="info">Choose a file to begin.</div>
+  <div id="stage" class="stage"></div>
+</section>
+
+<section id="recvSec" class="card" hidden>
+  <button id="cam">Start camera</button>
+  <video id="video" playsinline muted></video>
+  <canvas id="cv" hidden></canvas>
+  <progress id="prog" value="0" max="1"></progress>
+  <div id="recvInfo" class="info">Point the back camera at the sender's grid and fill the view with the codes.</div>
+  <div id="result"></div>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const BS = 256; // bytes per block; smaller = more reliable scanning, more frames
+
+/* ---------- helpers ---------- */
+const T = new Uint32Array(256);
+for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; T[n] = c >>> 0; }
+const crc32 = u8 => { let c = 0xFFFFFFFF; for (const b of u8) c = T[(c ^ b) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+const b64 = u8 => { let s = ''; for (const b of u8) s += String.fromCharCode(b); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const xor = (a, b) => { for (let j = 0; j < a.length; j++) a[j] ^= b[j]; };
+async function pipe(bytes, Stream) {
+  const s = new Blob([bytes]).stream().pipeThrough(new Stream('gzip'));
+  return new Uint8Array(await new Response(s).arrayBuffer());
+}
+const gz = b => pipe(b, CompressionStream);
+const gunz = b => pipe(b, DecompressionStream);
+
+/* ---------- LT fountain code (robust soliton, peeling decoder) ---------- */
+const rng = seed => { let a = seed >>> 0; return () => { a = (a + 0x6D2B79F5) | 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; };
+const cdfCache = {};
+function cdf(k) {
+  if (cdfCache[k]) return cdfCache[k];
+  const c = 0.1, delta = 0.05, R = c * Math.log(k / delta) * Math.sqrt(k);
+  const pivot = Math.max(1, Math.min(k, Math.floor(k / R)));
+  const w = new Float64Array(k + 1); let sum = 0;
+  for (let i = 1; i <= k; i++) {
+    const rho = i === 1 ? 1 / k : 1 / (i * (i - 1));
+    const tau = i < pivot ? R / (i * k) : i === pivot ? R * Math.log(R / delta) / k : 0;
+    w[i] = rho + tau; sum += w[i];
+  }
+  const out = new Float64Array(k + 1); let acc = 0;
+  for (let i = 1; i <= k; i++) { acc += w[i] / sum; out[i] = acc; }
+  return (cdfCache[k] = out);
+}
+function neighbors(seed, k) {
+  if (k === 1) return [0];
+  const r = rng(seed), u = r(), F = cdf(k);
+  let d = 1; while (d < k && F[d] < u) d++;
+  const set = new Set();
+  while (set.size < d) set.add(Math.floor(r() * k));
+  return [...set];
+}
+
+/* ---------- sender ---------- */
+let job = null, seed = 1, timer = null, wake = null;
+function makeDrop(s) {
+  const data = new Uint8Array(BS);
+  for (const i of neighbors(s, job.meta.k)) xor(data, job.blocks[i]);
+  const m = job.meta;
+  return ['LT1', s, m.k, BS, m.len, m.c, m.crc, m.name, b64(data)].join('|');
+}
+$('file').onchange = async e => {
+  const f = e.target.files[0]; if (!f) return;
+  const raw = new Uint8Array(await f.arrayBuffer());
+  const comp = await gz(raw);
+  const c = comp.length < raw.length ? 1 : 0;
+  const data = c ? comp : raw;
+  const k = Math.max(1, Math.ceil(data.length / BS));
+  const blocks = [];
+  for (let i = 0; i < k; i++) { const b = new Uint8Array(BS); b.set(data.subarray(i * BS, (i + 1) * BS)); blocks.push(b); }
+  job = { blocks, meta: { k, len: data.length, c, crc: crc32(raw), name: encodeURIComponent(f.name) } };
+  seed = 1;
+  $('start').disabled = false;
+  $('sendInfo').textContent = `${f.name}: ${(raw.length / 1024).toFixed(1)} KB` +
+    (c ? ` → ${(data.length / 1024).toFixed(1)} KB compressed` : ' (compression gave no gain, sending raw)') +
+    `\n${k} blocks of ${BS} bytes`;
+};
+function show() {
+  const g = +$('grid').value, stage = $('stage');
+  stage.style.gridTemplateColumns = `repeat(${g}, 1fr)`;
+  stage.replaceChildren();
+  for (let j = 0; j < g * g; j++) {
+    const q = qrcode(0, 'L');
+    q.addData(makeDrop(seed++)); q.make();
+    const img = new Image(); img.src = q.createDataURL(6, 4); img.alt = '';
+    stage.appendChild(img);
+  }
+}
+$('area').oninput = () => $('areaV').textContent = $('area').value;
+$('fps').oninput = () => $('fpsV').textContent = $('fps').value;
+$('start').onclick = () => {
+  if (!job) return;
+  $('stage').style.width = $('area').value + 'vmin';
+  show();
+  timer = setInterval(show, 1000 / +$('fps').value);
+  $('start').disabled = true; $('stop').disabled = false;
+  if (navigator.wakeLock) navigator.wakeLock.request('screen').then(l => wake = l).catch(() => {});
+};
+$('stop').onclick = () => {
+  clearInterval(timer); timer = null;
+  if (wake) { wake.release(); wake = null; }
+  $('start').disabled = false; $('stop').disabled = true;
+};
+
+/* ---------- receiver ---------- */
+let st = null, stream = null;
+function reset(key, m) {
+  st = { key, k: m.k, len: m.len, c: m.c, crc: m.crc, name: m.name,
+         blocks: new Array(m.k), known: 0, pending: [], seen: new Set(), count: 0, done: false };
+}
+function addDrop(s, payload) {
+  const nb = new Set(neighbors(s, st.k)), data = payload.slice();
+  for (const i of [...nb]) if (st.blocks[i]) { xor(data, st.blocks[i]); nb.delete(i); }
+  if (nb.size === 0) return;
+  const d = { nb, data };
+  if (nb.size === 1) resolve(d); else st.pending.push(d);
+}
+function resolve(d) {
+  const q = [d];
+  while (q.length) {
+    const cur = q.pop();
+    if (cur.nb.size !== 1) continue;
+    const i = [...cur.nb][0];
+    if (st.blocks[i]) { cur.nb.delete(i); continue; }
+    st.blocks[i] = cur.data; st.known++; cur.nb.delete(i);
+    for (const p of st.pending) if (p.nb.has(i)) {
+      p.nb.delete(i); xor(p.data, cur.data);
+      if (p.nb.size === 1) q.push(p);
+    }
+    st.pending = st.pending.filter(p => p.nb.size > 1);
+  }
+}
+function ingest(text) {
+  if (st && st.done) return;
+  const p = text.split('|');
+  if (p.length !== 9 || p[0] !== 'LT1') return;
+  const seedN = +p[1], k = +p[2], len = +p[4], c = +p[5], crc = +p[6], name = p[7], payload = p[8];
+  const key = `${crc}-${len}-${k}`;
+  if (!st || st.key !== key) reset(key, { k, len, c, crc, name });
+  if (st.seen.has(seedN)) return;
+  st.seen.add(seedN); st.count++;
+  addDrop(seedN, unb64(payload));
+  updateUI();
+  if (st.known === st.k) finish();
+}
+function updateUI() {
+  $('prog').value = st.known / st.k;
+  $('recvInfo').textContent = `Droplets received: ${st.count}\nBlocks recovered: ${st.known} of ${st.k}`;
+}
+async function finish() {
+  st.done = true;
+  const data = new Uint8Array(st.len);
+  st.blocks.forEach((b, i) => data.set(b.subarray(0, Math.min(BS, st.len - i * BS)), i * BS));
+  const out = st.c ? await gunz(data) : data;
+  const ok = crc32(out) === st.crc;
+  const res = $('result'); res.replaceChildren();
+  const msg = document.createElement('p');
+  msg.className = ok ? 'good' : 'bad';
+  msg.textContent = ok ? 'Checksum OK. File received.' : 'Checksum failed. The file may be corrupted, do not use it.';
+  res.appendChild(msg);
+  if (ok) {
+    let name = 'received.bin'; try { name = decodeURIComponent(st.name); } catch (e) {}
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([out])); a.download = name;
+    a.textContent = `Download ${name}`; a.className = 'dl';
+    res.appendChild(a);
+  }
+  stopCam();
+}
+
+/* camera and multi-code scanning: each frame is cut into g x g tiles, one per code */
+$('cam').onclick = async () => {
+  if (stream) return;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 } }, audio: false });
+  } catch (e) { $('recvInfo').textContent = 'Camera unavailable: ' + e.message; return; }
+  const v = $('video'); v.srcObject = stream; await v.play();
+  $('cam').textContent = 'Camera on'; $('cam').disabled = true;
+  scanLoop();
+};
+function stopCam() {
+  if (stream) stream.getTracks().forEach(t => t.stop());
+  stream = null; $('cam').disabled = false; $('cam').textContent = 'Start camera';
+}
+function scanLoop() {
+  if (!stream) return;
+  const v = $('video'), cv = $('cv'), ctx = cv.getContext('2d', { willReadFrequently: true });
+  if (v.readyState >= 2 && !(st && st.done)) {
+    const w = Math.min(v.videoWidth, 960), h = Math.round(v.videoHeight * w / v.videoWidth);
+    cv.width = w; cv.height = h; ctx.drawImage(v, 0, 0, w, h);
+    for (const g of [1, 2, 3]) decodeGrid(ctx, w, h, g);
+  }
+  setTimeout(scanLoop, 60);
+}
+function decodeGrid(ctx, w, h, g) {
+  const cw = w / g, ch = h / g, ox = cw * 0.1, oy = ch * 0.1;
+  for (let r = 0; r < g; r++) for (let c = 0; c < g; c++) {
+    const x0 = Math.max(0, Math.floor(c * cw - ox)), y0 = Math.max(0, Math.floor(r * ch - oy));
+    const x1 = Math.min(w, Math.ceil((c + 1) * cw + ox)), y1 = Math.min(h, Math.ceil((r + 1) * ch + oy));
+    const im = ctx.getImageData(x0, y0, x1 - x0, y1 - y0);
+    const code = jsQR(im.data, im.width, im.height, { inversionAttempts: 'dontInvert' });
+    if (code && code.data.startsWith('LT1|')) ingest(code.data);
+  }
+}
+
+/* ---------- tabs ---------- */
+function tab(send) {
+  $('sendSec').hidden = !send; $('recvSec').hidden = send;
+  $('tSend').classList.toggle('on', send); $('tRecv').classList.toggle('on', !send);
+  if (send) stopCam();
+}
+$('tSend').onclick = () => tab(true);
+$('tRecv').onclick = () => tab(false);
+</script>
+</body>
+</html>
